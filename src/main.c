@@ -501,6 +501,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance,
         overlay_show(g_app.hwnd, overlay_test_text, &g_app.cfg);
     }
 
+    /* 隐藏的自测参数：启动后直接打开设置窗口，方便截图核对布局 */
+    if (command_line != NULL && wcsstr(command_line, L"--open-settings") != NULL) {
+        PostMessageW(g_app.hwnd, WM_COMMAND, IDM_SETTINGS, 0);
+    }
+
     if (auto_cancel) {
         capture_set_auto_cancel(TRUE);
         LOG_INFO("main", L"自动测试：ESC 取消");

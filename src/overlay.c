@@ -351,8 +351,8 @@ static void place_near_cursor(void)
                 SetRect(&g_ov.theme.toolbar_rect, g_ov.theme.toolbar_rect.left, sh + g_ov.theme.gap,
                         g_ov.theme.toolbar_rect.right, sh + g_ov.theme.gap + g_ov.theme.toolbar_h);
             } else {
-                g_ov.y = g_selection.top - g_ov.height;
-                g_ov.source_origin.y = g_ov.height - sh - g_ov.theme.padding;
+                g_ov.source_origin.y = g_ov.theme.toolbar_h + g_ov.theme.gap;
+                g_ov.y = g_selection.top - g_ov.source_origin.y;
                 SetRect(&g_ov.theme.toolbar_rect, g_ov.theme.toolbar_rect.left, 0,
                         g_ov.theme.toolbar_rect.right, g_ov.theme.toolbar_h);
                 if (g_ov.y < mi.rcWork.top + margin) {
@@ -550,8 +550,11 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg,
 
     case WM_MOUSELEAVE:
         g_ov.tracking_leave = FALSE;
-        if (g_ov.hover_button != OVERLAY_BTN_NONE && !g_ov.dragging) {
+        if ((g_ov.hover_button != OVERLAY_BTN_NONE || g_ov.tip_text != NULL) && !g_ov.dragging) {
             g_ov.hover_button = OVERLAY_BTN_NONE;
+            g_ov.tip_text = NULL;
+            g_ov.tip_w = 0;
+            g_ov.tip_h = 0;
             render_now();
         }
         return 0;

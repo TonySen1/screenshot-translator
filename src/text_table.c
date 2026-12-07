@@ -10,6 +10,7 @@ void text_table_free(TextTable *table)
         for (int i = 0; i < table->rows * table->cols; i++) heap_free(table->cells[i]);
         heap_free(table->cells);
     }
+    heap_free(table->regions);
     *table = (TextTable){0};
 }
 

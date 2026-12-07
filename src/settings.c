@@ -30,6 +30,7 @@
 /* 控件 ID。每个字段只有一份：切提供商时按 providers.c 里的注册表重填，
    不再为 DeepL / OpenAI 各留一行专用控件。 */
 enum {
+    IDC_SEC_SERVICE = 100,
     IDC_LBL_PROVIDER,
     IDC_COMBO_PROVIDER,
     IDC_LBL_BASE,
@@ -45,6 +46,7 @@ enum {
     IDC_LBL_LANG,
     IDC_EDIT_LANG,
 
+    IDC_SEC_HOTKEY,
     IDC_LBL_HOTKEY,
     IDC_EDIT_HOTKEY,
     IDC_LBL_EXITKEY,
@@ -55,6 +57,18 @@ enum {
     IDC_BTN_SAVE,
     IDC_BTN_CANCEL
 };
+
+#define STATUS_INFO  0
+#define STATUS_OK    1
+#define STATUS_ERR   2
+
+#define FIELD_BOX_MAX 6
+
+typedef struct FieldBox {
+    int  edit_id;
+    RECT rect;
+    BOOL visible;
+} FieldBox;
 
 /* 工作线程 -> 窗口的私有消息 */
 #define WM_SETTINGS_NET_DONE (WM_APP + 20)
@@ -87,6 +101,8 @@ typedef struct SettingsState {
     HWND    picker;          /* 模型选择窗；非空表示它正开着 */
     UINT    dpi;
     HFONT   font;
+    HFONT   section_font;
+    HFONT   small_font;
 
     Config  edited;
     BOOL    saved;
@@ -111,17 +127,28 @@ typedef struct SettingsState {
     wchar_t draft_openai_base[512];
     wchar_t draft_openai_model[128];
 
-    /* 深色主题的画刷，窗口销毁时释放 */
+    /* 主题画刷，窗口销毁时释放 */
     HBRUSH  bg_brush;
     HBRUSH  field_brush;
+    HBRUSH  readonly_brush;
 
-    /* 底部 GitHub 图标尺寸（位置在 WM_PAINT 里按左下角算） */
+    /* 自定义绘制状态：圆角输入框外框、分隔线、悬停按钮、状态语义色 */
+    FieldBox field_boxes[FIELD_BOX_MAX];
+    int      field_box_count;
+    int      focused_edit_id;
+    int      hover_btn_id;
+    int      divider1_y;
+    int      divider2_y;
+    int      footer_btn_y;
+    int      footer_btn_h;
+    int      status_kind;
+
+    /* 底部 GitHub 图标尺寸与热区（客户区坐标） */
     int     footer_icon;
-
-    /* 图标和版本号的可点击区域（客户区坐标），由 WM_PAINT 更新 */
     RECT    footer_icon_rect;
     RECT    footer_text_rect;
     BOOL    footer_hover;
+    BOOL    tracking_mouse;
 } SettingsState;
 
 static SettingsState g_st;
@@ -135,17 +162,63 @@ static int scale(int value)
     return MulDiv(value, (int)dpi, 96);
 }
 
-static HFONT make_ui_font(UINT dpi)
+static HFONT make_font_styled(UINT dpi, int pt_x10, int weight)
 {
     NONCLIENTMETRICSW ncm;
     memset(&ncm, 0, sizeof(ncm));
     ncm.cbSize = sizeof(ncm);
 
     if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-        ncm.lfMessageFont.lfHeight = -MulDiv(9, (int)dpi, 72);
+        ncm.lfMessageFont.lfHeight = -MulDiv(pt_x10, (int)dpi, 720);
+        if (weight > 0) ncm.lfMessageFont.lfWeight = weight;
         return CreateFontIndirectW(&ncm.lfMessageFont);
     }
     return (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+}
+
+static HFONT make_ui_font(UINT dpi)
+{
+    return make_font_styled(dpi, 90, 0);
+}
+
+static LRESULT CALLBACK hover_btn_proc(HWND hwnd, UINT msg,
+                                       WPARAM wparam, LPARAM lparam,
+                                       UINT_PTR id_subclass, DWORD_PTR ref)
+{
+    (void)id_subclass;
+    (void)ref;
+
+    switch (msg) {
+    case WM_MOUSEMOVE: {
+        int id = GetDlgCtrlID(hwnd);
+        if (g_st.hover_btn_id != id) {
+            g_st.hover_btn_id = id;
+            InvalidateRect(hwnd, NULL, FALSE);
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            tme.dwHoverTime = 0;
+            TrackMouseEvent(&tme);
+        }
+        break;
+    }
+    case WM_MOUSELEAVE:
+        if (g_st.hover_btn_id == GetDlgCtrlID(hwnd)) {
+            g_st.hover_btn_id = 0;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        break;
+    case WM_SETCURSOR:
+        if (IsWindowEnabled(hwnd)) {
+            SetCursor(LoadCursorW(NULL, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
 }
 
 static HWND add_control(HWND parent, const wchar_t *cls, const wchar_t *text,
@@ -161,6 +234,9 @@ static HWND add_control(HWND parent, const wchar_t *cls, const wchar_t *text,
             SendMessageW(control, WM_SETFONT, (WPARAM)g_st.font, TRUE);
         }
         dark_mode_apply_control(control);
+        if (_wcsicmp(cls, L"BUTTON") == 0 && (style & BS_OWNERDRAW)) {
+            SetWindowSubclass(control, hover_btn_proc, 2, 0);
+        }
     }
     return control;
 }
@@ -183,9 +259,118 @@ static wchar_t *trim_in_place(wchar_t *text)
     return text;
 }
 
+static void set_status_kind(const wchar_t *text, int kind)
+{
+    g_st.status_kind = kind;
+    SetDlgItemTextW(g_st.hwnd, IDC_LBL_STATUS, text ? text : L"");
+    HWND st = GetDlgItem(g_st.hwnd, IDC_LBL_STATUS);
+    if (st != NULL) InvalidateRect(st, NULL, TRUE);
+}
+
 static void set_status(const wchar_t *text)
 {
-    SetDlgItemTextW(g_st.hwnd, IDC_LBL_STATUS, text ? text : L"");
+    set_status_kind(text, STATUS_INFO);
+}
+
+static void set_status_ok(const wchar_t *text)
+{
+    set_status_kind(text, STATUS_OK);
+}
+
+static void set_status_err(const wchar_t *text)
+{
+    set_status_kind(text, STATUS_ERR);
+}
+
+static void invalidate_field_box(int edit_id)
+{
+    if (g_st.hwnd == NULL) return;
+    for (int i = 0; i < g_st.field_box_count; i++) {
+        if (g_st.field_boxes[i].edit_id == edit_id) {
+            RECT r = g_st.field_boxes[i].rect;
+            InflateRect(&r, 2, 2);
+            InvalidateRect(g_st.hwnd, &r, TRUE);
+            return;
+        }
+    }
+}
+
+static void draw_owner_button(const DRAWITEMSTRUCT *dis, BOOL primary, BOOL hovered)
+{
+    if (dis == NULL || dis->hDC == NULL) return;
+
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    BOOL dark     = dark_mode_is_enabled();
+    BOOL disabled = (dis->itemState & ODS_DISABLED) != 0;
+    BOOL pressed  = (dis->itemState & ODS_SELECTED) != 0;
+    BOOL focused  = (dis->itemState & ODS_FOCUS) != 0;
+
+    /* 先用窗口底色清角，避免圆角外露出残影 */
+    HBRUSH bg = dark ? g_st.bg_brush : GetSysColorBrush(COLOR_BTNFACE);
+    if (bg != NULL) FillRect(dc, &rc, bg);
+
+    unsigned int fill_argb, border_argb;
+    COLORREF text_col;
+
+    if (primary) {
+        if (disabled) {
+            fill_argb   = dark ? 0xFF2B2B2Bu : 0xFFDCDCDCu;
+            border_argb = dark ? 0xFF383838u : 0xFFC8C8C8u;
+            text_col    = dark ? RGB(0x70, 0x70, 0x70) : RGB(0x88, 0x88, 0x88);
+        } else if (pressed) {
+            fill_argb   = dark ? 0xFF005FA8u : 0xFF005299u;
+            border_argb = dark ? 0xFF006FC4u : 0xFF004A8Au;
+            text_col    = RGB(0xFF, 0xFF, 0xFF);
+        } else if (hovered) {
+            fill_argb   = dark ? 0xFF1A86D9u : 0xFF1574C4u;
+            border_argb = dark ? 0xFF3B9CE6u : 0xFF0F65ADu;
+            text_col    = RGB(0xFF, 0xFF, 0xFF);
+        } else {
+            fill_argb   = dark ? 0xFF0078D4u : 0xFF0067C0u;
+            border_argb = focused ? (dark ? 0xFF60CDFFu : 0xFF003F75u)
+                                  : (dark ? 0xFF1A8CE5u : 0xFF005A9Eu);
+            text_col    = RGB(0xFF, 0xFF, 0xFF);
+        }
+    } else {
+        if (disabled) {
+            fill_argb   = dark ? 0xFF242424u : 0xFFEFEFEFu;
+            border_argb = dark ? 0xFF303030u : 0xFFD8D8D8u;
+            text_col    = dark ? RGB(0x66, 0x66, 0x66) : RGB(0x9A, 0x9A, 0x9A);
+        } else if (pressed) {
+            fill_argb   = dark ? 0xFF252525u : 0xFFE5E5E5u;
+            border_argb = dark ? 0xFF404040u : 0xFFB8B8B8u;
+            text_col    = dark ? RGB(0xD8, 0xD8, 0xD8) : RGB(0x1E, 0x1E, 0x1E);
+        } else if (hovered) {
+            fill_argb   = dark ? 0xFF383838u : 0xFFF5F5F5u;
+            border_argb = dark ? 0xFF525252u : 0xFFB4B4B4u;
+            text_col    = dark ? RGB(0xF5, 0xF5, 0xF5) : RGB(0x11, 0x11, 0x11);
+        } else {
+            fill_argb   = dark ? 0xFF2D2D2Du : 0xFFFFFFFFu;
+            border_argb = focused ? (dark ? 0xFF4CC2FFu : 0xFF0067C0u)
+                                  : (dark ? 0xFF434343u : 0xFFC8C8C8u);
+            text_col    = dark ? RGB(0xE8, 0xE8, 0xE8) : RGB(0x1E, 0x1E, 0x1E);
+        }
+    }
+
+    int radius = scale(5);
+    gdiplus_draw_round_box(dc, rc.left, rc.top, rc.right - rc.left,
+                           rc.bottom - rc.top, radius, fill_argb, border_argb);
+
+    wchar_t label[64] = L"";
+    GetWindowTextW(dis->hwndItem, label, 64);
+
+    HFONT old_font = NULL;
+    HFONT btn_font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
+    if (btn_font != NULL) old_font = (HFONT)SelectObject(dc, btn_font);
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, text_col);
+    RECT tr = rc;
+    if (pressed) OffsetRect(&tr, 0, 1);
+    DrawTextW(dc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    if (old_font != NULL) SelectObject(dc, old_font);
 }
 
 /* 复制一份宽字符串（跨线程传参用，必须有自己的副本） */
@@ -350,6 +535,8 @@ static void save_shown_fields(void)
     }
 }
 
+static void relayout_controls(void);
+
 /* 按"当前提供商 + 是否正在请求"决定哪些控件可用 */
 static void refresh_enable_states(void)
 {
@@ -372,6 +559,10 @@ static void refresh_enable_states(void)
     EnableWindow(GetDlgItem(g_st.hwnd, IDC_BTN_TEST), ready && !busy);
     EnableWindow(GetDlgItem(g_st.hwnd, IDC_BTN_KEY_PAGE),
                  ready && info->key_url != NULL && !busy);
+
+    invalidate_field_box(IDC_EDIT_BASE);
+    invalidate_field_box(IDC_EDIT_KEY);
+    invalidate_field_box(IDC_EDIT_MODEL);
 }
 
 /* 切提供商：把旧输入收进草稿，再把新提供商的真实地址与草稿填回控件 */
@@ -414,6 +605,7 @@ static void apply_provider_controls(void)
     }
 
     refresh_enable_states();
+    relayout_controls();
 }
 
 /* DeepL 下改密钥就同步端点：:fx 结尾 -> api-free，其余 -> 付费端点 */
@@ -525,6 +717,7 @@ static void begin_net_job(NetJob *job)
         return;
     }
     refresh_enable_states();
+    relayout_controls();
 }
 
 /* 按当前选中的提供商发一次连通性检查：DeepL 查用量、Google 发一条短文本、
@@ -658,12 +851,12 @@ static void on_net_done(NetResult *result)
     refresh_enable_states();
 
     if (result == NULL) {
-        set_status(L"请求失败：内部错误");
+        set_status_err(L"请求失败：内部错误");
         return;
     }
 
     if (result->error != NULL) {
-        set_status(result->error);
+        set_status_err(result->error);
         LOG_WARN("settings", L"网络操作失败：%ls", result->error);
     } else if (result->kind == NET_TEST) {
         const ProviderInfo *info = provider_info(result->provider);
@@ -675,7 +868,7 @@ static void on_net_done(NetResult *result)
             _snwprintf_s(text, 192, _TRUNCATE, L"%ls 连接成功，密钥与配置可用",
                          info ? info->name : L"服务");
         }
-        set_status(text);
+        set_status_ok(text);
     } else {
         /* 模型列表：拿第一条填进模型框，其余弹窗让用户选 */
         wchar_t *first = result->text;
@@ -683,7 +876,7 @@ static void on_net_done(NetResult *result)
         if (nl != NULL) *nl = 0;
 
         SetDlgItemTextW(g_st.hwnd, IDC_EDIT_MODEL, first);
-        set_status(L"已填入第一个模型，可在下拉里换");
+        set_status_ok(L"已填入第一个模型，可在弹窗里切换");
 
         if (nl != NULL) {
             *nl = L'\n';
@@ -737,8 +930,7 @@ static void commit_recorded_hotkey(const wchar_t *combo)
 
     const wchar_t *reason = NULL;
     if (!hotkey_probe(g_app.hwnd, combo, slot, &reason)) {
-        SetDlgItemTextW(g_st.hwnd, IDC_LBL_STATUS,
-                        reason ? reason : L"该组合不可用");
+        set_status_err(reason ? reason : L"该组合不可用");
         /* 留在录制模式，让用户重新按 */
         return;
     }
@@ -908,142 +1100,216 @@ static BOOL validate_and_save(void)
     return TRUE;
 }
 
-static void build_layout(HWND hwnd)
+static int measure_wrapped_height(HWND hwnd, HFONT font, const wchar_t *text, int width)
 {
-    const int pad     = scale(10);
-    const int group   = scale(16);      /* 分组标题行高 */
-    const int row     = scale(22);
-    const int gap     = scale(4);
-    const int line_h  = scale(15);
-    const int label_w = scale(84);
-    const int edit_w  = scale(320);
-    const int btn_w   = scale(82);
-    const int btn_h   = scale(24);
+    if (text == NULL || text[0] == 0 || width <= 0) return 0;
 
-    int x_left  = pad;
-    int x_field = pad + label_w + scale(8);
-    int y       = pad;
+    HDC dc = GetDC(hwnd);
+    if (dc == NULL) return scale(16) * 2;
 
+    HFONT old = font ? (HFONT)SelectObject(dc, font) : NULL;
+    RECT rc = { 0, 0, width, 0 };
+    DrawTextW(dc, text, -1, &rc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+    if (old != NULL) SelectObject(dc, old);
+    ReleaseDC(hwnd, dc);
 
-    /* 翻译服务分组 */
-    add_control(hwnd, L"STATIC", L"翻译服务", SS_LEFT,
-                x_left, y, scale(200), line_h, 0);
-    y += group + gap;
+    int h = rc.bottom - rc.top;
+    return h > 0 ? h : scale(15);
+}
 
-    add_control(hwnd, L"STATIC", L"提供商", SS_LEFT,
-                x_left, y + scale(4), label_w, line_h, IDC_LBL_PROVIDER);
-    HWND provider_combo = add_control(hwnd, L"COMBOBOX", L"",
-                WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                x_field, y, edit_w, row, IDC_COMBO_PROVIDER);
-    if (provider_combo != NULL) {
-        /* 下拉只列可见项；隐藏项不进列表，但仍留在注册表里 */
-        int count = provider_visible_count();
-        for (int i = 0; i < count; i++) {
-            const ProviderInfo *item = provider_visible_at(i);
-            if (item == NULL) continue;
-            const wchar_t *suffix = !item->implemented ? L"（暂不可用）"
-                                   : item->needs_key ? L"（需密钥）"
-                                                     : L"（免密钥）";
-            wchar_t label[128];
-            _snwprintf_s(label, 128, _TRUNCATE, L"%ls%ls", item->name, suffix);
-            SendMessageW(provider_combo, CB_ADDSTRING, 0, (LPARAM)label);
+static int measure_font_height(HWND hwnd, HFONT font)
+{
+    HDC dc = GetDC(hwnd);
+    if (dc == NULL) return scale(16);
+
+    HFONT old = font ? (HFONT)SelectObject(dc, font) : NULL;
+    TEXTMETRICW tm;
+    memset(&tm, 0, sizeof(tm));
+    int h = GetTextMetricsW(dc, &tm) ? (int)tm.tmHeight : scale(16);
+    if (old != NULL) SelectObject(dc, old);
+    ReleaseDC(hwnd, dc);
+    return h;
+}
+
+static void show_ctrl(int id, BOOL visible)
+{
+    HWND c = GetDlgItem(g_st.hwnd, id);
+    if (c != NULL) ShowWindow(c, visible ? SW_SHOW : SW_HIDE);
+}
+
+static void place_ctrl(int id, int x, int y, int w, int h)
+{
+    HWND c = GetDlgItem(g_st.hwnd, id);
+    if (c != NULL) MoveWindow(c, x, y, w, h, TRUE);
+}
+
+static void place_edit_box(int edit_id, int x, int y, int w, int h,
+                           int text_h, BOOL visible)
+{
+    show_ctrl(edit_id, visible);
+
+    if (g_st.field_box_count < FIELD_BOX_MAX) {
+        FieldBox *fb = &g_st.field_boxes[g_st.field_box_count++];
+        fb->edit_id = edit_id;
+        fb->rect.left   = x;
+        fb->rect.top    = y;
+        fb->rect.right  = x + w;
+        fb->rect.bottom = y + h;
+        fb->visible     = visible;
+    }
+
+    if (!visible) return;
+
+    int pad_x = scale(8);
+    int eh = text_h + 2;
+    if (eh > h - 4) eh = h - 4;
+    if (eh < 8) eh = 8;
+    int ey = y + (h - eh) / 2;
+    int ew = w - pad_x * 2;
+    if (ew < 8) ew = 8;
+    place_ctrl(edit_id, x + pad_x, ey, ew, eh);
+}
+
+static void relayout_controls(void)
+{
+    HWND hwnd = g_st.hwnd;
+    if (hwnd == NULL) return;
+
+    const ProviderInfo *info = provider_info(g_st.shown_provider);
+    BOOL show_key   = (info != NULL && info->needs_key);
+    BOOL show_key_btn = (show_key && info->key_url != NULL);
+    BOOL show_model = (info != NULL && info->needs_model);
+
+    const int pad_x     = scale(22);
+    const int pad_top   = scale(18);
+    const int pad_bot   = scale(16);
+    const int sec_h     = scale(20);
+    const int sec_gap   = scale(12);
+    const int row_h     = scale(28);
+    const int row_gap   = scale(10);
+    const int label_w   = scale(76);
+    const int label_gap = scale(12);
+    const int field_w   = scale(372);
+    const int btn_w     = scale(86);
+    const int btn_gap   = scale(8);
+    const int footer_bw = scale(88);
+    const int footer_bh = scale(30);
+
+    int text_h  = measure_font_height(hwnd, g_st.font);
+    int small_h = measure_font_height(hwnd, g_st.small_font);
+    int lbl_off = (row_h - text_h) / 2;
+
+    int x_left  = pad_x;
+    int x_field = pad_x + label_w + label_gap;
+    int y       = pad_top;
+
+    g_st.field_box_count = 0;
+
+    /* ---- 翻译服务 ---- */
+    place_ctrl(IDC_SEC_SERVICE, x_left, y, scale(200), sec_h);
+    y += sec_h + sec_gap;
+
+    place_ctrl(IDC_LBL_PROVIDER, x_left, y + lbl_off, label_w, text_h + 2);
+    place_ctrl(IDC_COMBO_PROVIDER, x_field, y, field_w, scale(220));
+    y += row_h + row_gap;
+
+    /* 接口地址 + 测试连接 */
+    place_ctrl(IDC_LBL_BASE, x_left, y + lbl_off, label_w, text_h + 2);
+    place_edit_box(IDC_EDIT_BASE, x_field, y, field_w - btn_w - btn_gap, row_h,
+                   text_h, TRUE);
+    place_ctrl(IDC_BTN_TEST, x_field + field_w - btn_w, y, btn_w, row_h);
+    y += row_h + row_gap;
+
+    /* 密钥行：仅在需要密钥的提供商下显示 */
+    show_ctrl(IDC_LBL_KEY, show_key);
+    show_ctrl(IDC_BTN_KEY_PAGE, show_key_btn);
+    if (show_key) {
+        int key_w = show_key_btn ? (field_w - btn_w - btn_gap) : field_w;
+        place_ctrl(IDC_LBL_KEY, x_left, y + lbl_off, label_w, text_h + 2);
+        place_edit_box(IDC_EDIT_KEY, x_field, y, key_w, row_h, text_h, TRUE);
+        if (show_key_btn) {
+            place_ctrl(IDC_BTN_KEY_PAGE, x_field + field_w - btn_w, y, btn_w, row_h);
+        }
+        y += row_h + row_gap;
+    } else {
+        place_edit_box(IDC_EDIT_KEY, 0, 0, 0, 0, text_h, FALSE);
+    }
+
+    /* 模型行：仅在 OpenAI 兼容等需要模型的提供商下显示 */
+    show_ctrl(IDC_LBL_MODEL, show_model);
+    show_ctrl(IDC_BTN_MODELS, show_model);
+    if (show_model) {
+        place_ctrl(IDC_LBL_MODEL, x_left, y + lbl_off, label_w, text_h + 2);
+        place_edit_box(IDC_EDIT_MODEL, x_field, y, field_w - btn_w - btn_gap, row_h,
+                       text_h, TRUE);
+        place_ctrl(IDC_BTN_MODELS, x_field + field_w - btn_w, y, btn_w, row_h);
+        y += row_h + row_gap;
+    } else {
+        place_edit_box(IDC_EDIT_MODEL, 0, 0, 0, 0, text_h, FALSE);
+    }
+
+    /* 提供商说明：按实际换行高度排布，不留多余空白也不裁切 */
+    {
+        wchar_t hint[512] = L"";
+        GetDlgItemTextW(hwnd, IDC_LBL_PROVIDER_HINT, hint, 512);
+        int hh = measure_wrapped_height(hwnd, g_st.small_font, hint, field_w);
+        if (hh > 0) {
+            show_ctrl(IDC_LBL_PROVIDER_HINT, TRUE);
+            place_ctrl(IDC_LBL_PROVIDER_HINT, x_field, y - scale(2), field_w, hh + scale(2));
+            y += hh + row_gap;
+        } else {
+            show_ctrl(IDC_LBL_PROVIDER_HINT, FALSE);
         }
     }
-    y += row + gap;
 
-    /* 接口地址：固定端点的提供商只读回显真实地址，OpenAI 兼容可自行修改 */
-    add_control(hwnd, L"STATIC", L"接口地址", SS_LEFT,
-                x_left, y + scale(4), label_w, line_h, IDC_LBL_BASE);
-    add_control(hwnd, L"EDIT", L"",
-                WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                x_field, y, edit_w - btn_w - gap, row, IDC_EDIT_BASE);
-    SendDlgItemMessageW(hwnd, IDC_EDIT_BASE, EM_SETLIMITTEXT, 511, 0);
-    add_control(hwnd, L"BUTTON", L"测试连接",
-                WS_TABSTOP | BS_PUSHBUTTON,
-                x_field + edit_w - btn_w, y, btn_w, row, IDC_BTN_TEST);
-    y += row + gap;
+    /* 目标语言 */
+    place_ctrl(IDC_LBL_LANG, x_left, y + lbl_off, label_w, text_h + 2);
+    place_edit_box(IDC_EDIT_LANG, x_field, y, field_w, row_h, text_h, TRUE);
+    y += row_h + scale(16);
 
-    add_control(hwnd, L"STATIC", L"API 密钥", SS_LEFT | SS_ENDELLIPSIS,
-                x_left, y + scale(4), label_w, line_h, IDC_LBL_KEY);
-    add_control(hwnd, L"EDIT", L"",
-                WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
-                x_field, y, edit_w - btn_w - gap, row, IDC_EDIT_KEY);
-    SendDlgItemMessageW(hwnd, IDC_EDIT_KEY, EM_SETLIMITTEXT, 511, 0);
-    add_control(hwnd, L"BUTTON", L"申请地址",
-                WS_TABSTOP | BS_PUSHBUTTON,
-                x_field + edit_w - btn_w, y, btn_w, row, IDC_BTN_KEY_PAGE);
-    y += row + gap;
+    /* 分隔线 1 */
+    g_st.divider1_y = y;
+    y += scale(16);
 
-    add_control(hwnd, L"STATIC", L"模型", SS_LEFT,
-                x_left, y + scale(4), label_w, line_h, IDC_LBL_MODEL);
-    add_control(hwnd, L"EDIT", L"",
-                WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                x_field, y, edit_w - btn_w - gap, row, IDC_EDIT_MODEL);
-    SendDlgItemMessageW(hwnd, IDC_EDIT_MODEL, EM_SETLIMITTEXT, 127, 0);
-    add_control(hwnd, L"BUTTON", L"拉取列表",
-                WS_TABSTOP | BS_PUSHBUTTON,
-                x_field + edit_w - btn_w, y, btn_w, row, IDC_BTN_MODELS);
-    y += row + gap;
+    /* ---- 快捷键 ---- */
+    place_ctrl(IDC_SEC_HOTKEY, x_left, y, scale(200), sec_h);
+    y += sec_h + sec_gap;
 
-    /* 提供商说明：真实接口地址与密钥申请地址都写在这里，方便看不惯按钮时手工复制 */
-    add_control(hwnd, L"STATIC", L"", SS_LEFT,
-                x_field, y, edit_w, line_h * 4, IDC_LBL_PROVIDER_HINT);
-    y += line_h * 4 + gap;
+    place_ctrl(IDC_LBL_HOTKEY, x_left, y + lbl_off, label_w, text_h + 2);
+    place_edit_box(IDC_EDIT_HOTKEY, x_field, y, field_w, row_h, text_h, TRUE);
+    y += row_h + row_gap;
 
-    add_control(hwnd, L"STATIC", L"目标语言", SS_LEFT,
-                x_left, y + scale(4), label_w, line_h, IDC_LBL_LANG);
-    add_control(hwnd, L"EDIT", L"",
-                WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                x_field, y, edit_w, row, IDC_EDIT_LANG);
-    y += row + gap + scale(4);
+    place_ctrl(IDC_LBL_EXITKEY, x_left, y + lbl_off, label_w, text_h + 2);
+    place_edit_box(IDC_EDIT_EXITKEY, x_field, y, field_w, row_h, text_h, TRUE);
+    y += row_h + scale(6);
 
-    /* 快捷键分组 */
-    add_control(hwnd, L"STATIC", L"快捷键", SS_LEFT,
-                x_left, y, scale(200), line_h, 0);
-    y += group;
+    place_ctrl(IDC_LBL_HINT, x_field, y, field_w, small_h + scale(4));
+    y += small_h + scale(14);
 
-    add_control(hwnd, L"STATIC", L"截图翻译", SS_LEFT,
-                x_left, y + scale(4), label_w, line_h, IDC_LBL_HOTKEY);
-    add_control(hwnd, L"EDIT", L"",
-                WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                x_field, y, edit_w, row, IDC_EDIT_HOTKEY);
-    y += row + gap;
-
-    add_control(hwnd, L"STATIC", L"退出程序", SS_LEFT,
-                x_left, y + scale(4), label_w, line_h, IDC_LBL_EXITKEY);
-    add_control(hwnd, L"EDIT", L"",
-                WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                x_field, y, edit_w, row, IDC_EDIT_EXITKEY);
-    y += row + scale(4);
-
-    add_control(hwnd, L"STATIC", L"点击输入框后直接按组合键录制，Esc 取消。",
-                SS_LEFT, x_field, y, edit_w, line_h, IDC_LBL_HINT);
-    y += line_h + scale(10);
-
-    /* 状态行：两行高，避免文字变化时窗口跳动 */
-    add_control(hwnd, L"STATIC", L"",
-                SS_LEFT | SS_ENDELLIPSIS,
-                x_left, y, edit_w + label_w, line_h * 2, IDC_LBL_STATUS);
-    y += line_h * 2 + scale(8);
-
-    /* 底部一行：右边按钮；GitHub 图标和版本号贴在右下角，由 WM_PAINT 绘制 */
+    /* 状态行：固定两行高，测试或校验提示出现时窗口不跳动 */
     {
-        int row_h = btn_h > scale(20) ? btn_h : scale(20);
-
-        /* 图标尺寸；实际位置在 WM_PAINT 里按右下角计算 */
-        g_st.footer_icon = scale(16);
-
-        int btn_x = x_field + edit_w - btn_w * 2 - gap;
-        add_control(hwnd, L"BUTTON", L"取消",
-                    WS_TABSTOP | BS_PUSHBUTTON,
-                    btn_x, y, btn_w, btn_h, IDC_BTN_CANCEL);
-        add_control(hwnd, L"BUTTON", L"保存",
-                    WS_TABSTOP | BS_DEFPUSHBUTTON,
-                    btn_x + btn_w + gap, y, btn_w, btn_h, IDC_BTN_SAVE);
-        y += row_h + pad;
+        int status_h = (text_h + scale(3)) * 2;
+        place_ctrl(IDC_LBL_STATUS, x_left, y, label_w + label_gap + field_w, status_h);
+        y += status_h + scale(10);
     }
 
-    g_st.client_w = x_field + edit_w + pad;
+    /* 分隔线 2 */
+    g_st.divider2_y = y;
+    y += scale(14);
+
+    /* 底部操作栏：左下角 GitHub 标志 + 版本号，右下角 取消 / 保存 */
+    g_st.footer_icon  = scale(16);
+    g_st.footer_btn_y = y;
+    g_st.footer_btn_h = footer_bh;
+
+    {
+        int btn_x = x_field + field_w - footer_bw * 2 - btn_gap;
+        place_ctrl(IDC_BTN_CANCEL, btn_x, y, footer_bw, footer_bh);
+        place_ctrl(IDC_BTN_SAVE, btn_x + footer_bw + btn_gap, y, footer_bw, footer_bh);
+        y += footer_bh + pad_bot;
+    }
+
+    g_st.client_w = x_field + field_w + pad_x;
     g_st.client_h = y;
 
     /* 客户区固定成布局尺寸（算进标题栏与边框） */
@@ -1058,6 +1324,125 @@ static void build_layout(HWND hwnd)
                      g_st.client_h + frame_h,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
+
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
+static void build_layout(HWND hwnd)
+{
+    const int row_h = scale(28);
+
+    /* 翻译服务分组 */
+    HWND sec1 = add_control(hwnd, L"STATIC", L"翻译服务", SS_LEFT,
+                            0, 0, 10, 10, IDC_SEC_SERVICE);
+    if (sec1 != NULL && g_st.section_font != NULL) {
+        SendMessageW(sec1, WM_SETFONT, (WPARAM)g_st.section_font, TRUE);
+    }
+
+    add_control(hwnd, L"STATIC", L"提供商", SS_LEFT,
+                0, 0, 10, 10, IDC_LBL_PROVIDER);
+    HWND provider_combo = add_control(hwnd, L"COMBOBOX", L"",
+                WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+                0, 0, 10, row_h, IDC_COMBO_PROVIDER);
+    if (provider_combo != NULL) {
+        SendMessageW(provider_combo, CB_SETITEMHEIGHT, (WPARAM)-1,
+                     (LPARAM)(row_h - scale(6)));
+        SendMessageW(provider_combo, CB_SETITEMHEIGHT, (WPARAM)0,
+                     (LPARAM)scale(28));
+        /* 下拉只列可见项；隐藏项不进列表，但仍留在注册表里 */
+        int count = provider_visible_count();
+        for (int i = 0; i < count; i++) {
+            const ProviderInfo *item = provider_visible_at(i);
+            if (item == NULL) continue;
+            const wchar_t *suffix = !item->implemented ? L"（暂不可用）"
+                                   : item->needs_key ? L"（需密钥）"
+                                                     : L"（免密钥）";
+            wchar_t label[128];
+            _snwprintf_s(label, 128, _TRUNCATE, L"%ls%ls", item->name, suffix);
+            SendMessageW(provider_combo, CB_ADDSTRING, 0, (LPARAM)label);
+        }
+    }
+
+    /* 接口地址：固定端点的提供商只读回显真实地址，OpenAI 兼容可自行修改 */
+    add_control(hwnd, L"STATIC", L"接口地址", SS_LEFT,
+                0, 0, 10, 10, IDC_LBL_BASE);
+    add_control(hwnd, L"EDIT", L"",
+                WS_TABSTOP | ES_AUTOHSCROLL,
+                0, 0, 10, 10, IDC_EDIT_BASE);
+    SendDlgItemMessageW(hwnd, IDC_EDIT_BASE, EM_SETLIMITTEXT, 511, 0);
+    add_control(hwnd, L"BUTTON", L"测试连接",
+                WS_TABSTOP | BS_OWNERDRAW,
+                0, 0, 10, 10, IDC_BTN_TEST);
+
+    add_control(hwnd, L"STATIC", L"API 密钥", SS_LEFT | SS_ENDELLIPSIS,
+                0, 0, 10, 10, IDC_LBL_KEY);
+    add_control(hwnd, L"EDIT", L"",
+                WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+                0, 0, 10, 10, IDC_EDIT_KEY);
+    SendDlgItemMessageW(hwnd, IDC_EDIT_KEY, EM_SETLIMITTEXT, 511, 0);
+    add_control(hwnd, L"BUTTON", L"申请地址",
+                WS_TABSTOP | BS_OWNERDRAW,
+                0, 0, 10, 10, IDC_BTN_KEY_PAGE);
+
+    add_control(hwnd, L"STATIC", L"模型", SS_LEFT,
+                0, 0, 10, 10, IDC_LBL_MODEL);
+    add_control(hwnd, L"EDIT", L"",
+                WS_TABSTOP | ES_AUTOHSCROLL,
+                0, 0, 10, 10, IDC_EDIT_MODEL);
+    SendDlgItemMessageW(hwnd, IDC_EDIT_MODEL, EM_SETLIMITTEXT, 127, 0);
+    add_control(hwnd, L"BUTTON", L"拉取列表",
+                WS_TABSTOP | BS_OWNERDRAW,
+                0, 0, 10, 10, IDC_BTN_MODELS);
+
+    /* 提供商说明：真实接口地址与密钥申请地址都写在这里，方便手工复制 */
+    HWND phint = add_control(hwnd, L"STATIC", L"", SS_LEFT | SS_NOPREFIX,
+                             0, 0, 10, 10, IDC_LBL_PROVIDER_HINT);
+    if (phint != NULL && g_st.small_font != NULL) {
+        SendMessageW(phint, WM_SETFONT, (WPARAM)g_st.small_font, TRUE);
+    }
+
+    add_control(hwnd, L"STATIC", L"目标语言", SS_LEFT,
+                0, 0, 10, 10, IDC_LBL_LANG);
+    add_control(hwnd, L"EDIT", L"",
+                WS_TABSTOP | ES_AUTOHSCROLL,
+                0, 0, 10, 10, IDC_EDIT_LANG);
+
+    /* 快捷键分组 */
+    HWND sec2 = add_control(hwnd, L"STATIC", L"快捷键", SS_LEFT,
+                            0, 0, 10, 10, IDC_SEC_HOTKEY);
+    if (sec2 != NULL && g_st.section_font != NULL) {
+        SendMessageW(sec2, WM_SETFONT, (WPARAM)g_st.section_font, TRUE);
+    }
+
+    add_control(hwnd, L"STATIC", L"截图翻译", SS_LEFT,
+                0, 0, 10, 10, IDC_LBL_HOTKEY);
+    add_control(hwnd, L"EDIT", L"",
+                WS_TABSTOP | ES_AUTOHSCROLL,
+                0, 0, 10, 10, IDC_EDIT_HOTKEY);
+
+    add_control(hwnd, L"STATIC", L"退出程序", SS_LEFT,
+                0, 0, 10, 10, IDC_LBL_EXITKEY);
+    add_control(hwnd, L"EDIT", L"",
+                WS_TABSTOP | ES_AUTOHSCROLL,
+                0, 0, 10, 10, IDC_EDIT_EXITKEY);
+
+    HWND khint = add_control(hwnd, L"STATIC", L"点击输入框后直接按组合键录制，Esc 取消。",
+                             SS_LEFT | SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_HINT);
+    if (khint != NULL && g_st.small_font != NULL) {
+        SendMessageW(khint, WM_SETFONT, (WPARAM)g_st.small_font, TRUE);
+    }
+
+    /* 状态行：两行高，避免文字变化时窗口跳动 */
+    add_control(hwnd, L"STATIC", L"",
+                SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+                0, 0, 10, 10, IDC_LBL_STATUS);
+
+    add_control(hwnd, L"BUTTON", L"取消",
+                WS_TABSTOP | BS_OWNERDRAW,
+                0, 0, 10, 10, IDC_BTN_CANCEL);
+    add_control(hwnd, L"BUTTON", L"保存",
+                WS_TABSTOP | BS_OWNERDRAW,
+                0, 0, 10, 10, IDC_BTN_SAVE);
 }
 
 static void center_window(HWND hwnd, HWND owner)
@@ -1162,14 +1547,22 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
 
         if (dark_mode_is_enabled()) {
-            st->bg_brush = CreateSolidBrush(dark_bg_color());
-            st->field_brush = CreateSolidBrush(dark_field_color());
+            st->bg_brush       = CreateSolidBrush(dark_bg_color());
+            st->field_brush    = CreateSolidBrush(RGB(0x2A, 0x2A, 0x2A));
+            st->readonly_brush = CreateSolidBrush(RGB(0x23, 0x23, 0x23));
+        } else {
+            st->bg_brush       = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
+            st->field_brush    = CreateSolidBrush(RGB(0xFF, 0xFF, 0xFF));
+            st->readonly_brush = CreateSolidBrush(RGB(0xEB, 0xEB, 0xEB));
         }
         return 0;
     }
 
+    case DM_GETDEFID:
+        return MAKELRESULT(IDC_BTN_SAVE, DC_HASDEFID);
+
     case WM_ERASEBKGND: {
-        if (!dark_mode_is_enabled() || g_st.bg_brush == NULL) break;
+        if (g_st.bg_brush == NULL) break;
 
         RECT rc;
         GetClientRect(hwnd, &rc);
@@ -1177,69 +1570,218 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
         return 1;
     }
 
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lparam;
+        if (dis != NULL && dis->CtlType == ODT_BUTTON) {
+            BOOL primary = (dis->CtlID == IDC_BTN_SAVE);
+            BOOL hovered = (g_st.hover_btn_id == (int)dis->CtlID);
+            draw_owner_button(dis, primary, hovered);
+            return TRUE;
+        }
+        if (dis != NULL && dis->CtlType == ODT_COMBOBOX) {
+            HDC dc = dis->hDC;
+            RECT rc = dis->rcItem;
+            BOOL dark = dark_mode_is_enabled();
+            BOOL selected = (dis->itemState & ODS_SELECTED) != 0;
+            BOOL edit_box = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
+
+            COLORREF bg_col, fg_col;
+            if (dark) {
+                if (edit_box) {
+                    bg_col = RGB(0x2A, 0x2A, 0x2A);
+                    fg_col = RGB(0xEE, 0xEE, 0xEE);
+                } else if (selected) {
+                    bg_col = RGB(0x00, 0x67, 0xC0);
+                    fg_col = RGB(0xFF, 0xFF, 0xFF);
+                } else {
+                    bg_col = RGB(0x26, 0x26, 0x26);
+                    fg_col = RGB(0xE8, 0xE8, 0xE8);
+                }
+            } else {
+                if (selected && !edit_box) {
+                    bg_col = RGB(0x00, 0x67, 0xC0);
+                    fg_col = RGB(0xFF, 0xFF, 0xFF);
+                } else {
+                    bg_col = RGB(0xFF, 0xFF, 0xFF);
+                    fg_col = RGB(0x1E, 0x1E, 0x1E);
+                }
+            }
+
+            HBRUSH br = CreateSolidBrush(bg_col);
+            if (br != NULL) {
+                FillRect(dc, &rc, br);
+                DeleteObject(br);
+            }
+
+            if (dis->itemID != (UINT)-1) {
+                wchar_t text[128] = L"";
+                SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, (LPARAM)text);
+
+                HFONT old_font = g_st.font ? (HFONT)SelectObject(dc, g_st.font) : NULL;
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, fg_col);
+
+                RECT tr = rc;
+                tr.left  += scale(8);
+                tr.right -= scale(6);
+                DrawTextW(dc, text, -1, &tr,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (old_font != NULL) SelectObject(dc, old_font);
+            }
+            return TRUE;
+        }
+        break;
+    }
+
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        if (dc != NULL && g_st.footer_icon > 0) {
-            /* 右下角对齐：图标 + 版本号贴着客户端右下角 */
+        if (dc != NULL) {
             RECT rc;
             GetClientRect(hwnd, &rc);
+            BOOL dark = dark_mode_is_enabled();
 
-            wchar_t version[64];
-            _snwprintf_s(version, 64, _TRUNCATE, L"v%ls", APP_VERSION);
-
-            HFONT old_font = NULL;
-            if (g_st.font != NULL) {
-                old_font = (HFONT)SelectObject(dc, g_st.font);
+            /* 1. 分组与页脚分隔线 */
+            {
+                COLORREF div_col = dark ? RGB(0x2F, 0x2F, 0x2F) : RGB(0xDC, 0xDC, 0xDC);
+                HBRUSH div_br = CreateSolidBrush(div_col);
+                if (div_br != NULL) {
+                    int pad_x = scale(22);
+                    if (g_st.divider1_y > 0) {
+                        RECT d1 = { pad_x, g_st.divider1_y, rc.right - pad_x, g_st.divider1_y + 1 };
+                        FillRect(dc, &d1, div_br);
+                    }
+                    if (g_st.divider2_y > 0) {
+                        RECT d2 = { pad_x, g_st.divider2_y, rc.right - pad_x, g_st.divider2_y + 1 };
+                        FillRect(dc, &d2, div_br);
+                    }
+                    DeleteObject(div_br);
+                }
             }
 
-            /* 先量版本号宽度，再整体右对齐 */
-            SIZE text_size;
-            GetTextExtentPoint32W(dc, version, (int)wcslen(version), &text_size);
+            /* 2. 输入框圆角外框（聚焦蓝色描边，只读浅灰底色） */
+            {
+                int radius = scale(5);
+                for (int i = 0; i < g_st.field_box_count; i++) {
+                    const FieldBox *fb = &g_st.field_boxes[i];
+                    if (!fb->visible) continue;
 
-            int margin = g_st.footer_icon;
-            int icon = g_st.footer_icon;
-            int gap_px = icon / 3;
+                    HWND edit = GetDlgItem(hwnd, fb->edit_id);
+                    BOOL readonly = (edit != NULL) &&
+                                    ((GetWindowLongW(edit, GWL_STYLE) & ES_READONLY) != 0);
+                    BOOL focused = (g_st.focused_edit_id == fb->edit_id) ||
+                                   (g_st.recording_id == fb->edit_id);
 
-            /* 放左下角：右下角被保存/取消按钮占着 */
-            int block_x = margin;
-            int block_y = rc.bottom - margin - icon;
-            if (block_x < 0) block_x = 0;
-            if (block_y < 0) block_y = 0;
+                    unsigned int fill_argb, border_argb;
+                    if (dark) {
+                        fill_argb = readonly ? 0xFF232323u : 0xFF2A2A2Au;
+                        border_argb = focused  ? 0xFF4CC2FFu
+                                    : readonly ? 0xFF333333u
+                                               : 0xFF424242u;
+                    } else {
+                        fill_argb = readonly ? 0xFFEBEBEBu : 0xFFFFFFFFu;
+                        border_argb = focused  ? 0xFF0067C0u
+                                    : readonly ? 0xFFD4D4D4u
+                                               : 0xFFC6C6C6u;
+                    }
 
-            /* GitHub 标志用当前文字色，和版本号保持同一视觉层级 */
-            unsigned int icon_color = dark_mode_is_enabled()
-                                      ? 0xFF9A9A9A : 0xFF707070;
-            gdiplus_draw_github_mark(dc, block_x, block_y, icon, icon_color);
+                    gdiplus_draw_round_box(dc,
+                        fb->rect.left, fb->rect.top,
+                        fb->rect.right - fb->rect.left,
+                        fb->rect.bottom - fb->rect.top,
+                        radius, fill_argb, border_argb);
+                }
+            }
 
-            /* 记下两块热区，供点击时判断 */
-            g_st.footer_icon_rect.left   = block_x;
-            g_st.footer_icon_rect.top    = block_y;
-            g_st.footer_icon_rect.right  = block_x + icon;
-            g_st.footer_icon_rect.bottom = block_y + icon;
+            /* 3. 页脚左下角：GitHub 标志 + 版本号，与右侧按钮垂直居中对齐 */
+            if (g_st.footer_icon > 0) {
+                wchar_t version[64];
+                _snwprintf_s(version, 64, _TRUNCATE, L"v%ls", APP_VERSION);
 
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, dark_mode_is_enabled()
-                             ? dark_fg_dim_color()
-                             : GetSysColor(COLOR_GRAYTEXT));
+                HFONT use_font = g_st.small_font ? g_st.small_font : g_st.font;
+                HFONT old_font = use_font ? (HFONT)SelectObject(dc, use_font) : NULL;
 
-            RECT tr;
-            tr.left = block_x + icon + gap_px;
-            tr.top = block_y + (icon - (int)text_size.cy) / 2;
-            tr.right = rc.right;
-            tr.bottom = tr.top + text_size.cy;
-            DrawTextW(dc, version, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+                SIZE text_size;
+                GetTextExtentPoint32W(dc, version, (int)wcslen(version), &text_size);
 
-            g_st.footer_text_rect.left   = tr.left;
-            g_st.footer_text_rect.top    = tr.top;
-            g_st.footer_text_rect.right  = tr.left + (int)text_size.cx;
-            g_st.footer_text_rect.bottom = tr.bottom;
+                int icon = g_st.footer_icon;
+                int gap_px = scale(6);
+                int block_x = scale(22);
+                int block_y = g_st.footer_btn_y + (g_st.footer_btn_h - icon) / 2;
+                if (block_y < 0) block_y = 0;
 
-            if (old_font != NULL) SelectObject(dc, old_font);
+                unsigned int icon_color;
+                COLORREF ver_color;
+                if (dark) {
+                    icon_color = g_st.footer_hover ? 0xFFE8E8E8u : 0xFF8C8C8Cu;
+                    ver_color  = g_st.footer_hover ? RGB(0xE8, 0xE8, 0xE8)
+                                                   : RGB(0x8C, 0x8C, 0x8C);
+                } else {
+                    icon_color = g_st.footer_hover ? 0xFF1E1E1Eu : 0xFF707070u;
+                    ver_color  = g_st.footer_hover ? RGB(0x1E, 0x1E, 0x1E)
+                                                   : RGB(0x70, 0x70, 0x70);
+                }
+
+                gdiplus_draw_github_mark(dc, block_x, block_y, icon, icon_color);
+
+                g_st.footer_icon_rect.left   = block_x;
+                g_st.footer_icon_rect.top    = block_y;
+                g_st.footer_icon_rect.right  = block_x + icon;
+                g_st.footer_icon_rect.bottom = block_y + icon;
+
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, ver_color);
+
+                RECT tr;
+                tr.left   = block_x + icon + gap_px;
+                tr.top    = block_y + (icon - (int)text_size.cy) / 2;
+                tr.right  = tr.left + (int)text_size.cx + scale(4);
+                tr.bottom = tr.top + text_size.cy;
+                DrawTextW(dc, version, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+
+                g_st.footer_text_rect.left   = tr.left;
+                g_st.footer_text_rect.top    = tr.top;
+                g_st.footer_text_rect.right  = tr.left + (int)text_size.cx;
+                g_st.footer_text_rect.bottom = tr.bottom;
+
+                if (old_font != NULL) SelectObject(dc, old_font);
+            }
         }
         EndPaint(hwnd, &ps);
         return 0;
     }
+
+    case WM_MOUSEMOVE: {
+        POINT client = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+        BOOL over = footer_hit_test(client);
+        if (!g_st.tracking_mouse) {
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            tme.dwHoverTime = 0;
+            if (TrackMouseEvent(&tme)) g_st.tracking_mouse = TRUE;
+        }
+        if (over != g_st.footer_hover) {
+            g_st.footer_hover = over;
+            RECT inv;
+            UnionRect(&inv, &g_st.footer_icon_rect, &g_st.footer_text_rect);
+            InflateRect(&inv, 2, 2);
+            InvalidateRect(hwnd, &inv, TRUE);
+        }
+        break;
+    }
+
+    case WM_MOUSELEAVE:
+        g_st.tracking_mouse = FALSE;
+        if (g_st.footer_hover) {
+            g_st.footer_hover = FALSE;
+            RECT inv;
+            UnionRect(&inv, &g_st.footer_icon_rect, &g_st.footer_text_rect);
+            InflateRect(&inv, 2, 2);
+            InvalidateRect(hwnd, &inv, TRUE);
+        }
+        return 0;
 
     case WM_LBUTTONDOWN: {
         POINT client = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
@@ -1247,6 +1789,17 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
             LOG_INFO("settings", L"打开项目主页");
             open_repo_page();
             return 0;
+        }
+        /* 点进圆角输入框的内边距区域，同样把焦点交给对应 EDIT */
+        for (int i = 0; i < g_st.field_box_count; i++) {
+            const FieldBox *fb = &g_st.field_boxes[i];
+            if (fb->visible && PtInRect(&fb->rect, client)) {
+                HWND edit = GetDlgItem(hwnd, fb->edit_id);
+                if (edit != NULL && IsWindowEnabled(edit)) {
+                    SetFocus(edit);
+                    return 0;
+                }
+            }
         }
         break;
     }
@@ -1268,31 +1821,43 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
     case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLORBTN: {
         HDC dc = (HDC)wparam;
+        HWND ctrl = (HWND)lparam;
+        int id = ctrl ? GetDlgCtrlID(ctrl) : 0;
+        BOOL dark = dark_mode_is_enabled();
 
-        if (!dark_mode_is_enabled()) {
-            SetBkMode(dc, TRANSPARENT);
-            if (msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX) {
-                SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-                SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-                return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+        /* 只读 EDIT 会发 WM_CTLCOLORSTATIC 而不是 WM_CTLCOLOREDIT */
+        if (msg == WM_CTLCOLORSTATIC && ctrl != NULL) {
+            wchar_t cls[32] = L"";
+            GetClassNameW(ctrl, cls, 32);
+            if (_wcsicmp(cls, L"Edit") == 0) {
+                SetTextColor(dc, dark ? dark_fg_dim_color() : RGB(0x5A, 0x5A, 0x5A));
+                SetBkColor(dc, dark ? RGB(0x23, 0x23, 0x23) : RGB(0xEB, 0xEB, 0xEB));
+                return (LRESULT)g_st.readonly_brush;
             }
-            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
         }
 
         if (msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX) {
-            /* 输入框：深色底 + 浅色字 */
-            SetTextColor(dc, dark_fg_color());
-            SetBkColor(dc, dark_field_color());
-            if (g_st.field_brush == NULL) {
-                g_st.field_brush = CreateSolidBrush(dark_field_color());
-            }
+            SetTextColor(dc, dark ? dark_fg_color() : GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor(dc, dark ? RGB(0x2A, 0x2A, 0x2A) : RGB(0xFF, 0xFF, 0xFF));
             return (LRESULT)g_st.field_brush;
         }
 
-        /* 静态文本 / 分组标题：跟窗口底色一致，文字透明 */
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, dark_fg_color());
+        if (id == IDC_LBL_PROVIDER_HINT || id == IDC_LBL_HINT) {
+            SetTextColor(dc, dark ? dark_fg_dim_color() : RGB(0x66, 0x66, 0x66));
+        } else if (id == IDC_LBL_STATUS) {
+            if (g_st.status_kind == STATUS_OK) {
+                SetTextColor(dc, dark ? RGB(0x6C, 0xCB, 0x5F) : RGB(0x10, 0x7C, 0x10));
+            } else if (g_st.status_kind == STATUS_ERR) {
+                SetTextColor(dc, dark ? RGB(0xFF, 0x7B, 0x72) : RGB(0xC4, 0x2B, 0x1C));
+            } else {
+                SetTextColor(dc, dark ? dark_fg_dim_color() : RGB(0x5C, 0x5C, 0x5C));
+            }
+        } else if (id == IDC_SEC_SERVICE || id == IDC_SEC_HOTKEY) {
+            SetTextColor(dc, dark ? RGB(0xF3, 0xF3, 0xF3) : RGB(0x14, 0x14, 0x14));
+        } else {
+            SetTextColor(dc, dark ? RGB(0xD8, 0xD8, 0xD8) : RGB(0x26, 0x26, 0x26));
+        }
         return (LRESULT)g_st.bg_brush;
     }
 
@@ -1306,6 +1871,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
         if ((int)wparam == IDC_EDIT_HOTKEY ||
             (int)wparam == IDC_EDIT_EXITKEY) {
             start_recording((int)wparam);
+            invalidate_field_box((int)wparam);
         }
         return 0;
 
@@ -1313,14 +1879,18 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
         /* 录制模式：拦截按键，不让编辑框处理 */
         if (g_st.recording_id != 0) {
             if (wparam == VK_ESCAPE) {
+                int rec = g_st.recording_id;
                 stop_recording();
+                invalidate_field_box(rec);
                 return 0;
             }
             if (is_modifier_vk((UINT)wparam)) return 0;
 
             wchar_t combo[64];
             if (capture_combination((UINT)wparam, combo, 64)) {
+                int rec = g_st.recording_id;
                 commit_recorded_hotkey(combo);
+                invalidate_field_box(rec);
             }
             return 0;
         }
@@ -1334,23 +1904,41 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
 
             wchar_t combo[64];
             if (capture_combination((UINT)wparam, combo, 64)) {
+                int rec = g_st.recording_id;
                 commit_recorded_hotkey(combo);
+                invalidate_field_box(rec);
             }
             return 0;
         }
         break;
     }
 
-    case WM_COMMAND:
-        switch (LOWORD(wparam)) {
+    case WM_COMMAND: {
+        int id   = LOWORD(wparam);
+        int code = HIWORD(wparam);
+
+        if (code == EN_SETFOCUS) {
+            int prev = g_st.focused_edit_id;
+            g_st.focused_edit_id = id;
+            if (prev != 0 && prev != id) invalidate_field_box(prev);
+            invalidate_field_box(id);
+        } else if (code == EN_KILLFOCUS) {
+            if (g_st.focused_edit_id == id) {
+                g_st.focused_edit_id = 0;
+                invalidate_field_box(id);
+            }
+        }
+
+        switch (id) {
         case IDC_COMBO_PROVIDER:
-            if (HIWORD(wparam) == CBN_SELCHANGE) {
+            if (code == CBN_SELCHANGE) {
                 apply_provider_controls();
                 /* 上一条测试结果是上一个提供商的，切完就作废 */
                 set_status(L"");
             }
             return 0;
 
+        case IDOK:
         case IDC_BTN_SAVE:
             if (validate_and_save()) {
                 LOG_INFO("settings", L"配置已保存");
@@ -1359,6 +1947,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
             }
             return 0;
 
+        case IDCANCEL:
         case IDC_BTN_CANCEL:
             stop_recording();
             g_st.done = TRUE;
@@ -1379,24 +1968,30 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
 
         /* EN_CHANGE：DeepL 密钥一改，地址栏跟着换成对应端点 */
         case IDC_EDIT_KEY:
-            if (HIWORD(wparam) == EN_CHANGE) refresh_deepl_endpoint();
+            if (code == EN_CHANGE) refresh_deepl_endpoint();
             return 0;
 
-        /* 通知码 EN_SETFOCUS=0x0100，EN_KILLFOCUS=0x0200 */
         case IDC_EDIT_HOTKEY:
-            if (HIWORD(wparam) == 0x0100) start_recording(IDC_EDIT_HOTKEY);
-            else if (HIWORD(wparam) == 0x0200) stop_recording();
+            if (code == EN_SETFOCUS) start_recording(IDC_EDIT_HOTKEY);
+            else if (code == EN_KILLFOCUS) {
+                stop_recording();
+                invalidate_field_box(IDC_EDIT_HOTKEY);
+            }
             return 0;
 
         case IDC_EDIT_EXITKEY:
-            if (HIWORD(wparam) == 0x0100) start_recording(IDC_EDIT_EXITKEY);
-            else if (HIWORD(wparam) == 0x0200) stop_recording();
+            if (code == EN_SETFOCUS) start_recording(IDC_EDIT_EXITKEY);
+            else if (code == EN_KILLFOCUS) {
+                stop_recording();
+                invalidate_field_box(IDC_EDIT_EXITKEY);
+            }
             return 0;
 
         default:
             break;
         }
         return 0;
+    }
 
     case WM_CLOSE:
         stop_recording();
@@ -1416,6 +2011,10 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg,
         if (g_st.field_brush != NULL) {
             DeleteObject(g_st.field_brush);
             g_st.field_brush = NULL;
+        }
+        if (g_st.readonly_brush != NULL) {
+            DeleteObject(g_st.readonly_brush);
+            g_st.readonly_brush = NULL;
         }
         g_st.hwnd = NULL;
         return 0;
@@ -1480,13 +2079,15 @@ BOOL settings_show(HWND owner, Config *cfg)
     g_st.edited = *cfg;
     g_st.dpi = get_dpi(owner);
     if (g_st.dpi == 0) g_st.dpi = 96;
-    g_st.font = make_ui_font(g_st.dpi);
+    g_st.font         = make_ui_font(g_st.dpi);
+    g_st.section_font = make_font_styled(g_st.dpi, 100, FW_SEMIBOLD);
+    g_st.small_font   = make_font_styled(g_st.dpi, 85, 0);
 
     HWND hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         SETTINGS_CLASS, L"设置",
         WS_CAPTION | WS_SYSMENU | WS_POPUP,
-        CW_USEDEFAULT, CW_USEDEFAULT, scale(560), scale(720),
+        CW_USEDEFAULT, CW_USEDEFAULT, scale(520), scale(560),
         owner, NULL, instance, &g_st);
 
     g_st.hwnd = hwnd;
@@ -1494,6 +2095,8 @@ BOOL settings_show(HWND owner, Config *cfg)
     if (hwnd == NULL) {
         LOG_ERR("settings", L"创建设置窗口失败（错误 %lu）", GetLastError());
         if (g_st.font != NULL) DeleteObject(g_st.font);
+        if (g_st.section_font != NULL) DeleteObject(g_st.section_font);
+        if (g_st.small_font != NULL) DeleteObject(g_st.small_font);
         memset(&g_st, 0, sizeof(g_st));
         return FALSE;
     }
@@ -1519,7 +2122,22 @@ BOOL settings_show(HWND owner, Config *cfg)
 
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    SetFocus(GetDlgItem(hwnd, IDC_EDIT_BASE));
+    {
+        /* 初始焦点放到最有用的交互控件：需要填密钥且为空时直接进密钥框，否则放提供商下拉 */
+        const ProviderInfo *info = provider_info(g_st.shown_provider);
+        HWND focus_target = GetDlgItem(hwnd, IDC_COMBO_PROVIDER);
+        if (info != NULL && info->needs_key) {
+            wchar_t key[8] = L"";
+            get_edit_text(IDC_EDIT_KEY, key, 8);
+            if (key[0] == 0) {
+                HWND key_edit = GetDlgItem(hwnd, IDC_EDIT_KEY);
+                if (key_edit != NULL && IsWindowVisible(key_edit)) {
+                    focus_target = key_edit;
+                }
+            }
+        }
+        if (focus_target != NULL) SetFocus(focus_target);
+    }
 
     LOG_INFO("settings", L"设置窗口已打开");
 
@@ -1565,6 +2183,8 @@ BOOL settings_show(HWND owner, Config *cfg)
     }
 
     if (g_st.font != NULL) DeleteObject(g_st.font);
+    if (g_st.section_font != NULL) DeleteObject(g_st.section_font);
+    if (g_st.small_font != NULL) DeleteObject(g_st.small_font);
     memset(&g_st, 0, sizeof(g_st));
 
     LOG_INFO("settings", L"设置窗口已关闭（%ls）", saved ? L"已保存" : L"未修改");

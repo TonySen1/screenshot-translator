@@ -361,21 +361,36 @@ void dark_mode_apply_control(HWND control)
     wchar_t cls[64];
     GetClassNameW(control, cls, 64);
 
-    /* 只处理会画自己白底的控件：EDIT 和 LISTBOX。
-       Button / msctls_trackbar32 保持系统当前外观（用户明确要求别动）。
-       这里用"关掉主题"而不是换深色主题名：DarkMode_CFD 在不同版本上
-       表现不一致，关掉主题后 WM_CTLCOLOR* 设的颜色才稳定生效。 */
-    BOOL is_edit = (_wcsicmp(cls, L"Edit") == 0);
-    BOOL is_list = (_wcsicmp(cls, L"ListBox") == 0);
+    BOOL is_edit  = (_wcsicmp(cls, L"Edit") == 0);
+    BOOL is_list  = (_wcsicmp(cls, L"ListBox") == 0);
+    BOOL is_combo = (_wcsicmp(cls, L"ComboBox") == 0);
+    BOOL is_btn   = (_wcsicmp(cls, L"Button") == 0);
 
-    if (!is_edit && !is_list) return;
+    if (!is_edit && !is_list && !is_combo && !is_btn) return;
 
     if (g_allow_dark_window != NULL) {
         g_allow_dark_window(control, TRUE);
     }
 
     if (g_set_window_theme != NULL) {
-        g_set_window_theme(control, L"", L"");
+        if (is_combo) {
+            /* DarkMode_CFD 让 Win10/11 下拉框本体与箭头按深色绘制 */
+            g_set_window_theme(control, L"DarkMode_CFD", NULL);
+            COMBOBOXINFO cbi;
+            memset(&cbi, 0, sizeof(cbi));
+            cbi.cbSize = sizeof(cbi);
+            if (GetComboBoxInfo(control, &cbi) && cbi.hwndList != NULL) {
+                if (g_allow_dark_window != NULL) {
+                    g_allow_dark_window(cbi.hwndList, TRUE);
+                }
+                g_set_window_theme(cbi.hwndList, L"DarkMode_Explorer", NULL);
+            }
+        } else if (is_btn) {
+            g_set_window_theme(control, L"DarkMode_Explorer", NULL);
+        } else {
+            /* EDIT / LISTBOX 关掉主题后由 WM_CTLCOLOR* 稳定接管颜色 */
+            g_set_window_theme(control, L"", L"");
+        }
     }
 }
 

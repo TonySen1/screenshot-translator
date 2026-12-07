@@ -293,7 +293,8 @@ static BOOL layout_text(Graphics *g, const WCHAR *text,
         if (u->kind == KIND_SPACE && line_empty) continue;
 
         /* 放不下就换行。判断用的是"把这一单元接到当前行尾之后，
-           整行有多宽" —— 必须整段量，逐单元累加会偏小。 */
+           整行有多宽" —— 必须整段量并加上当前 run 起点 x，逐单元累加会偏小。 */
+        float merged_line_w = -1.0f;
         if (!line_empty) {
             float y_probe = pen_y + (line_h - box.Height) * 0.5f;
             int run_index = out->run_count - 1;
@@ -305,9 +306,10 @@ static BOOL layout_text(Graphics *g, const WCHAR *text,
                              fabsf(out->runs[run_index].y - y_probe) < 0.01f);
 
             float line_w = same_run
-                ? measure_run(g, text, out->runs[run_index].start,
-                              out->runs[run_index].len + u->len,
-                              font, unit_format)
+                ? (out->runs[run_index].x +
+                   measure_run(g, text, out->runs[run_index].start,
+                               out->runs[run_index].len + u->len,
+                               font, unit_format))
                 : pen_x + w;
 
             if (line_w > max_width) {
@@ -316,7 +318,59 @@ static BOOL layout_text(Graphics *g, const WCHAR *text,
                 pen_y += line_h;
                 line_empty = TRUE;
                 if (u->kind == KIND_SPACE) continue;
+            } else if (same_run) {
+                merged_line_w = line_w;
             }
+        }
+
+        /* 单个超长拉丁词/URL 超过整行最大宽度时，按字符边界切分换行，
+           避免溢出或迫使整段字号缩到 8px 甚至被截断。 */
+        if (line_empty && u->kind == KIND_LATIN && u->len > 1 && w > max_width && max_width > 0.0f) {
+            int seg_start = u->start;
+            int seg_end   = u->start + u->len;
+            float glyph_h = box.Height;
+            while (seg_start < seg_end && out->run_count < LAYOUT_MAX_UNITS) {
+                int lo = 1, hi = seg_end - seg_start, best_len = 1;
+                while (lo <= hi) {
+                    int mid = lo + (hi - lo) / 2;
+                    float mw = measure_run(g, text, seg_start, mid, font, unit_format);
+                    if (mw <= max_width) {
+                        best_len = mid;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                /* 如果后面还有剩余，优先在分隔符（/ - _ .）处断开更自然 */
+                if (seg_start + best_len < seg_end && best_len > 2) {
+                    for (int k = best_len; k >= best_len / 2 && k > 1; k--) {
+                        WCHAR ch = text[seg_start + k - 1];
+                        if (ch == L'/' || ch == L'-' || ch == L'_' || ch == L'.') {
+                            best_len = k;
+                            break;
+                        }
+                    }
+                }
+                float seg_w = measure_run(g, text, seg_start, best_len, font, unit_format);
+                TextRun *run = &out->runs[out->run_count++];
+                run->start = seg_start;
+                run->len   = best_len;
+                run->font  = u->font;
+                run->x     = 0.0f;
+                run->y     = pen_y + (line_h - glyph_h) * 0.5f;
+
+                seg_start += best_len;
+                if (seg_start < seg_end) {
+                    if (seg_w > max_line_w) max_line_w = seg_w;
+                    pen_x = 0.0f;
+                    pen_y += line_h;
+                    line_empty = TRUE;
+                } else {
+                    pen_x = seg_w;
+                    line_empty = FALSE;
+                }
+            }
+            continue;
         }
 
         /* box.Y 是 MeasureString 给出的基线偏移（通常为负），
@@ -332,7 +386,7 @@ static BOOL layout_text(Graphics *g, const WCHAR *text,
                 last->start + last->len == u->start &&
                 fabsf(last->y - y) < 0.01f) {
                 last->len += u->len;
-                pen_x += w;
+                pen_x = (merged_line_w >= 0.0f) ? merged_line_w : (pen_x + w);
                 line_empty = FALSE;
                 continue;
             }
@@ -794,20 +848,72 @@ static unsigned int region_ink(COLORREF fg)
 }
 
 static BOOL region_layout(Graphics *g, const wchar_t *text, Font *body,
-                          Font *emoji, float max_w, float max_h, TextLayout *out)
+                          Font *emoji, int font_px, float max_w, float max_h,
+                          TextLayout *out)
 {
     if (!text || !*text || !body || !out) return FALSE;
     layout_init(out);
     StringFormat fmt;
     setup_unit_format(&fmt);
     if (!layout_text(g, text, body, emoji, &fmt, max_w, out)) return FALSE;
-    return out->width <= max_w + 1.0f && out->height <= max_h + 1.0f;
+    if (out->width > max_w + 1.0f) return FALSE;
+
+    /* 单行时 GDI+ GetHeight 含 ~28% 行距留白；只要字形本身能放进 max_h，
+       不要因为外部行距把单行译文强行缩得比原文小一圈。 */
+    float line_h = (float)body->GetHeight(g);
+    if (line_h <= 0.0f) line_h = (float)font_px;
+    BOOL single_line = (out->height <= line_h + 0.5f);
+    float needed_h = single_line ? ((float)font_px * 1.05f) : out->height;
+    return needed_h <= max_h + 1.0f;
 }
 
-static void draw_positioned_region(Graphics *g, const TextTable *table,
-                                   int index, POINT origin,
-                                   const OverlayTheme *theme, Font *body, Font *emoji)
+static void center_layout_lines(Graphics *g, const wchar_t *text,
+                                Font *body, Font *emoji,
+                                StringFormat *fmt, TextLayout *lay)
 {
+    if (!lay || lay->run_count <= 1 || lay->width <= 0.0f) return;
+
+    int i = 0;
+    while (i < lay->run_count) {
+        float line_y = lay->runs[i].y;
+        int j = i;
+        float line_w = 0.0f;
+        while (j < lay->run_count && fabsf(lay->runs[j].y - line_y) <= 0.5f) {
+            const TextRun *r = &lay->runs[j];
+            Font *f = (r->font == FONT_EMOJI && emoji != NULL) ? emoji : body;
+            float end_x = r->x + measure_run(g, text, r->start, r->len, f, fmt);
+            if (end_x > line_w) line_w = end_x;
+            j++;
+        }
+        float shift = (lay->width - line_w) * 0.5f;
+        if (shift > 0.5f) {
+            for (int k = i; k < j; k++) lay->runs[k].x += shift;
+        }
+        i = j;
+    }
+}
+
+typedef struct PreparedRegion {
+    BOOL       valid;
+    BOOL       has_text;
+    RECT       erase_rect;
+    RECT       text_bg_rect;
+    COLORREF   background;
+    COLORREF   foreground;
+    int        x;
+    int        y;
+    TextLayout layout;
+    Font      *body;
+    Font      *emoji;
+    wchar_t   *ellipsis;
+    const wchar_t *draw_text;
+} PreparedRegion;
+
+static void prepare_positioned_region(Graphics *g, const TextTable *table,
+                                      int index, const OverlayTheme *theme,
+                                      PreparedRegion *out)
+{
+    memset(out, 0, sizeof(*out));
     const TextRegion *r = &table->regions[index];
     RECT b = r->bounds;
     RECT lim = r->limit;
@@ -817,84 +923,114 @@ static void draw_positioned_region(Graphics *g, const TextTable *table,
     if (b.right > lim.right) b.right = lim.right;
     if (b.bottom > lim.bottom) b.bottom = lim.bottom;
 
-    SolidBrush bg(Color(255, GetRValue(r->background), GetGValue(r->background),
-                        GetBValue(r->background)));
-    if (b.right > b.left && b.bottom > b.top) {
-        g->FillRectangle(&bg, (REAL)(origin.x + b.left), (REAL)(origin.y + b.top),
-                         (REAL)(b.right - b.left), (REAL)(b.bottom - b.top));
-    }
+    out->valid      = TRUE;
+    out->background = r->background;
+    out->foreground = r->foreground;
+
+    /* 擦除原文字形时向外扩 1px（夹在 lim 内），避免原文抗锯齿边缘残留重影 */
+    out->erase_rect.left   = (b.left > lim.left)     ? b.left - 1   : b.left;
+    out->erase_rect.top    = (b.top > lim.top)       ? b.top - 1    : b.top;
+    out->erase_rect.right  = (b.right < lim.right)   ? b.right + 1  : b.right;
+    out->erase_rect.bottom = (b.bottom < lim.bottom) ? b.bottom + 1 : b.bottom;
 
     const wchar_t *src = table->cells ? table->cells[index] : NULL;
-    if (!src || !*src || !body) return;
+    if (!src || !*src) return;
+
     float max_w = (float)(lim.right - lim.left);
     float max_h = (float)(lim.bottom - lim.top);
+
+    /* 按原区域行高估算目标起始字号：标题保持大号，小标签不浪费尝试次数 */
+    int source_lines = 1;
+    for (const wchar_t *p = src; *p; p++) if (*p == L'\n') source_lines++;
+    int orig_h = b.bottom - b.top;
+    int base = theme->font_px;
+    if (orig_h > 0) {
+        float est = ((float)orig_h / (float)source_lines) * 0.88f;
+        int est_px = (int)roundf(est);
+        if (est_px >= 8) base = est_px;
+    }
+    if (base < 8) base = 8;
+    if (base > 72) base = 72;
+
     TextLayout chosen;
     memset(&chosen, 0, sizeof(chosen));
-    Font *chosen_body = body;
-    Font *chosen_emoji = emoji;
+    Font *chosen_body = NULL;
+    Font *chosen_emoji = NULL;
     wchar_t *ellipsis = NULL;
 
-    int base = theme->font_px;
-    if (base < 8) base = 8;
     for (int px = base; px >= 8 && chosen.run_count == 0; px--) {
         Font *f = create_body_font(px);
         Font *e = create_emoji_font(px);
         TextLayout candidate;
         memset(&candidate, 0, sizeof(candidate));
-        if (region_layout(g, src, f, e, max_w, max_h, &candidate)) {
+        if (region_layout(g, src, f, e, px, max_w, max_h, &candidate)) {
             chosen = candidate; chosen_body = f; chosen_emoji = e; break;
         }
         layout_free(&candidate); delete f; delete e;
     }
+
+    /* 8px 仍放不下时逐字截断并加省略号；保证严格递减，绝不死循环 */
     if (chosen.run_count == 0) {
-        size_t n = wcslen(src);
-        while (n > 0 && chosen.run_count == 0) {
-            size_t cut = n > 1 ? n - 1 : 1;
+        size_t len = wcslen(src);
+        for (size_t cut = len > 0 ? len - 1 : 0; chosen.run_count == 0; ) {
             ellipsis = (wchar_t *)malloc((cut + 2) * sizeof(wchar_t));
             if (!ellipsis) break;
-            memcpy(ellipsis, src, cut * sizeof(wchar_t));
-            ellipsis[cut] = 0x2026; ellipsis[cut + 1] = 0;
-            Font *f = create_body_font(8); Font *e = create_emoji_font(8);
-            TextLayout candidate; memset(&candidate, 0, sizeof(candidate));
-            if (region_layout(g, ellipsis, f, e, max_w, max_h, &candidate)) {
+            if (cut > 0) memcpy(ellipsis, src, cut * sizeof(wchar_t));
+            ellipsis[cut] = 0x2026;
+            ellipsis[cut + 1] = 0;
+
+            Font *f = create_body_font(8);
+            Font *e = create_emoji_font(8);
+            TextLayout candidate;
+            memset(&candidate, 0, sizeof(candidate));
+            if (region_layout(g, ellipsis, f, e, 8, max_w, max_h, &candidate)) {
                 chosen = candidate; chosen_body = f; chosen_emoji = e; break;
             }
-            layout_free(&candidate); delete f; delete e; free(ellipsis); ellipsis = NULL;
-            n = cut;
+            layout_free(&candidate); delete f; delete e;
+            free(ellipsis); ellipsis = NULL;
+            if (cut == 0) break;
+            cut--;
         }
     }
-    if (chosen.run_count == 0) { free(ellipsis); return; }
 
-    int chosen_width = (int)ceilf(chosen.width);
-    int chosen_height = (int)ceilf(chosen.height);
-    int source_lines = 1;
-    for (const wchar_t *p = src; *p; p++) if (*p == L'\n') source_lines++;
-    int x = r->centered ? b.left + ((b.right - b.left) - chosen_width) / 2 : b.left;
-    int y = source_lines > 1 ? b.top : b.top + ((b.bottom - b.top) - chosen_height) / 2;
-    if (x < lim.left) x = lim.left;
-    if (y < lim.top) y = lim.top;
-    if (x + (int)ceilf(chosen.width) > lim.right) x = lim.right - (int)ceilf(chosen.width);
-    if (y + (int)ceilf(chosen.height) > lim.bottom) y = lim.bottom - (int)ceilf(chosen.height);
-    if (x < lim.left) x = lim.left;
-    if (y < lim.top) y = lim.top;
-
-    /* 只扩展原 glyph mask 到实际译文包围盒，绝不填充整个单元格。 */
-    g->FillRectangle(&bg, (REAL)(origin.x + x), (REAL)(origin.y + y),
-                     chosen.width, chosen.height);
-    SolidBrush ink(argb_to_color(region_ink(r->foreground)));
-    StringFormat fmt; setup_unit_format(&fmt);
-    const wchar_t *draw_text = ellipsis ? ellipsis : src;
-    for (int i = 0; i < chosen.run_count; i++) {
-        const TextRun *run = &chosen.runs[i];
-        Font *font = (run->font == FONT_EMOJI && chosen_emoji) ? chosen_emoji : chosen_body;
-        g->DrawString(draw_text + run->start, run->len, font,
-                      PointF((REAL)(origin.x + x) + run->x,
-                             (REAL)(origin.y + y) + run->y), &fmt, &ink);
+    if (chosen.run_count == 0 || chosen_body == NULL) {
+        free(ellipsis);
+        return;
     }
-    layout_free(&chosen);
-    if (chosen_body != body) delete chosen_body;
-    if (chosen_emoji != emoji) delete chosen_emoji;
-    free(ellipsis);
+
+    const wchar_t *draw_text = ellipsis ? ellipsis : src;
+    if (r->centered) {
+        StringFormat fmt;
+        setup_unit_format(&fmt);
+        center_layout_lines(g, draw_text, chosen_body, chosen_emoji, &fmt, &chosen);
+    }
+
+    int chosen_width  = (int)ceilf(chosen.width);
+    int chosen_height = (int)ceilf(chosen.height);
+    int x = r->centered ? b.left + ((b.right - b.left) - chosen_width) / 2 : b.left;
+    int y = (source_lines > 1)
+            ? b.top
+            : b.top + ((b.bottom - b.top) - chosen_height) / 2;
+
+    if (x < lim.left) x = lim.left;
+    if (y < lim.top) y = lim.top;
+    if (x + chosen_width > lim.right) x = lim.right - chosen_width;
+    if (y + chosen_height > lim.bottom) y = lim.bottom - chosen_height;
+    if (x < lim.left) x = lim.left;
+    if (y < lim.top) y = lim.top;
+
+    out->has_text = TRUE;
+    out->x = x;
+    out->y = y;
+    out->text_bg_rect.left   = x;
+    out->text_bg_rect.top    = y;
+    out->text_bg_rect.right  = x + chosen_width;
+    out->text_bg_rect.bottom = y + chosen_height;
+    out->layout    = chosen;
+    out->body      = chosen_body;
+    out->emoji     = chosen_emoji;
+    out->ellipsis  = ellipsis;
+    out->draw_text = draw_text;
 }
 
 BOOL overlay_measure_positioned(const TextTable *table, const OverlayTheme *theme,
@@ -930,12 +1066,57 @@ BOOL overlay_render_positioned(const TextTable *table, POINT origin,
     Graphics g(&bmp);
     g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     g.SetCompositingMode(CompositingModeSourceOver); g.Clear(Color(0, 0, 0, 0));
-    Font *body = create_body_font(theme->font_px);
-    Font *emoji = create_emoji_font(theme->font_px);
+
     int count = table->rows * table->cols;
     if (count > TEXT_TABLE_MAX_CELLS) count = TEXT_TABLE_MAX_CELLS;
-    for (int i = 0; i < count; i++) draw_positioned_region(&g, table, i, origin, theme, body, emoji);
-    delete body; delete emoji;
+
+    PreparedRegion *prepared = (count > 0)
+        ? (PreparedRegion *)calloc((size_t)count, sizeof(PreparedRegion))
+        : NULL;
+
+    if (prepared != NULL) {
+        /* 第一遍：测量全部区域并先画所有背景遮盖，避免后画区域的底色裁掉相邻译文 */
+        for (int i = 0; i < count; i++) {
+            prepare_positioned_region(&g, table, i, theme, &prepared[i]);
+            if (!prepared[i].valid) continue;
+            SolidBrush bg(Color(255, GetRValue(prepared[i].background),
+                                GetGValue(prepared[i].background),
+                                GetBValue(prepared[i].background)));
+            const RECT *er = &prepared[i].erase_rect;
+            if (er->right > er->left && er->bottom > er->top) {
+                g.FillRectangle(&bg, (REAL)(origin.x + er->left), (REAL)(origin.y + er->top),
+                                (REAL)(er->right - er->left), (REAL)(er->bottom - er->top));
+            }
+            if (prepared[i].has_text) {
+                const RECT *tr = &prepared[i].text_bg_rect;
+                g.FillRectangle(&bg, (REAL)(origin.x + tr->left), (REAL)(origin.y + tr->top),
+                                (REAL)(tr->right - tr->left), (REAL)(tr->bottom - tr->top));
+            }
+        }
+
+        /* 第二遍：在所有背景之上统一绘制译文 */
+        StringFormat fmt;
+        setup_unit_format(&fmt);
+        for (int i = 0; i < count; i++) {
+            PreparedRegion *pr = &prepared[i];
+            if (pr->has_text && pr->body != NULL && pr->draw_text != NULL) {
+                SolidBrush ink(argb_to_color(region_ink(pr->foreground)));
+                for (int r = 0; r < pr->layout.run_count; r++) {
+                    const TextRun *run = &pr->layout.runs[r];
+                    Font *font = (run->font == FONT_EMOJI && pr->emoji) ? pr->emoji : pr->body;
+                    g.DrawString(pr->draw_text + run->start, run->len, font,
+                                 PointF((REAL)(origin.x + pr->x) + run->x,
+                                        (REAL)(origin.y + pr->y) + run->y),
+                                 &fmt, &ink);
+                }
+            }
+            layout_free(&pr->layout);
+            delete pr->body;
+            delete pr->emoji;
+            free(pr->ellipsis);
+        }
+        free(prepared);
+    }
 
     ToolbarLayout lay; memset(&lay, 0, sizeof(lay)); lay.toolbar = RectF((REAL)theme->toolbar_rect.left,
         (REAL)theme->toolbar_rect.top, (REAL)(theme->toolbar_rect.right - theme->toolbar_rect.left),
@@ -1311,11 +1492,49 @@ BOOL gdiplus_draw_github_mark(HDC dc, int x, int y, int size,
     if (!svg_build(GITHUB_MARK_SVG, &path)) return FALSE;
 
     Matrix m;
+    REAL scale_factor = (REAL)size / 16.0f;
     m.Translate((REAL)x, (REAL)y);
+    m.Scale(scale_factor, scale_factor);
     path.Transform(&m);
 
     SolidBrush brush(argb_to_color(argb));
     g.FillPath(&brush, &path);
+    return TRUE;
+}
+
+BOOL gdiplus_draw_round_box(HDC dc, int x, int y, int width, int height,
+                            int radius, unsigned int fill_argb,
+                            unsigned int border_argb)
+{
+    if (!g_gdiplus_ready || dc == NULL || width <= 0 || height <= 0) return FALSE;
+
+    Graphics g(dc);
+    if (g.GetLastStatus() != Ok) return FALSE;
+
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+
+    RectF box((REAL)x + 0.5f, (REAL)y + 0.5f,
+              (REAL)width - 1.0f, (REAL)height - 1.0f);
+    if (box.Width < 1.0f) box.Width = 1.0f;
+    if (box.Height < 1.0f) box.Height = 1.0f;
+
+    float r = (float)radius;
+    if (r < 0.0f) r = 0.0f;
+    if (r > box.Width * 0.5f) r = box.Width * 0.5f;
+    if (r > box.Height * 0.5f) r = box.Height * 0.5f;
+
+    GraphicsPath path;
+    add_round_rect(&path, box, r);
+
+    if (fill_argb != 0) {
+        SolidBrush brush(argb_to_color(fill_argb));
+        g.FillPath(&brush, &path);
+    }
+    if (border_argb != 0) {
+        Pen pen(argb_to_color(border_argb), 1.0f);
+        g.DrawPath(&pen, &path);
+    }
     return TRUE;
 }
 

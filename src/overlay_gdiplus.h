@@ -94,6 +94,12 @@ BOOL gdiplus_draw_tooltip(HDC dc, const wchar_t *text, int font_px,
 BOOL gdiplus_draw_github_mark(HDC dc, int x, int y, int size,
                               unsigned int argb);
 
+/* 在 dc 上画一个抗锯齿圆角矩形（用于设置页输入框和按钮）。
+   fill_argb / border_argb 为 0 时跳过对应步骤。 */
+BOOL gdiplus_draw_round_box(HDC dc, int x, int y, int width, int height,
+                            int radius, unsigned int fill_argb,
+                            unsigned int border_argb);
+
 #ifdef __cplusplus
 }
 #endif

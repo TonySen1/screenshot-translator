@@ -124,6 +124,24 @@ class TableTests(unittest.TestCase):
         self.assertEqual(limits[2][0], 283); self.assertEqual(limits[2][2], 563)
         self.assertEqual(limits[4][0], 563); self.assertEqual(limits[4][2], 590)
         self.assertFalse(any(region["centered"] for region in table["regions"]))
+
+    def test_same_row_neighbors_are_isolated_horizontally(self):
+        # 仅两行并排（不足以触发 infer_columns）：左右两项不能互相侵入对方的 limit
+        lines = [line("Save", 20, 20, 60), line("Cancel", 140, 20, 80)]
+        table = worker.line_table(lines, 300, 80)
+        l0, l1 = table["regions"][0]["limit"], table["regions"][1]["limit"]
+        self.assertLessEqual(l0[2], l1[0])
+        self.assertEqual(l0[2], 110)
+        self.assertEqual(l1[0], 110)
+
+    def test_vertical_slack_never_overlaps_adjacent_lines(self):
+        lines = [line("Line 1", 20, 20, 200, 16), line("Line 2", 20, 44, 200, 16)]
+        table = worker.line_table(lines, 300, 100)
+        l0, l1 = table["regions"][0]["limit"], table["regions"][1]["limit"]
+        self.assertLess(l0[1], 20)
+        self.assertGreater(l0[3], 36)
+        self.assertLessEqual(l0[3], l1[1])
+        self.assertGreater(l1[3], 60)
     @unittest.skipUnless(os.environ.get("OCR_TABLE_RUNTIME"), "set OCR_TABLE_RUNTIME for real OCR regression")
     def test_real_ocr_rendered_screenshot_and_paragraph(self):
         from PIL import Image, ImageDraw, ImageFont

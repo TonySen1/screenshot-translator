@@ -254,20 +254,63 @@ def infer_columns(lines, width):
 def line_table(lines, width, height, image=None):
     if not lines: return None
     columns = infer_columns(lines, width)
-    regions, heights = [], []
+    parsed = []
     for line in lines:
         xs, ys = zip(*line["box"])
         left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
-        heights.append(max(1, bottom - top))
         center = (left + right) / 2
         col = min(range(len(columns)), key=lambda i: abs(center - (columns[i][0] + columns[i][1]) / 2))
         col_left, col_right = columns[col]
+        parsed.append((left, top, right, bottom, col, col_left, col_right))
+
+    # 先在同列同行内按水平中点隔离并排文本，避免单列回退时左右互相覆盖
+    hlimits = []
+    for i, (left, top, right, bottom, col, col_left, col_right) in enumerate(parsed):
+        lim_l, lim_r = col_left, col_right
+        hi = max(1, bottom - top)
+        for j, (ol, ot, or_, ob, ocol, _, _) in enumerate(parsed):
+            if i == j or ocol != col:
+                continue
+            ov_y = min(bottom, ob) - max(top, ot)
+            if ov_y <= min(hi, max(1, ob - ot)) * 0.35:
+                continue
+            if or_ <= left + 2:
+                lim_l = max(lim_l, (or_ + left) // 2)
+            elif ol >= right - 2:
+                lim_r = min(lim_r, (right + ol) // 2)
+        lim_l = min(lim_l, left)
+        lim_r = max(lim_r, right)
+        hlimits.append((lim_l, lim_r))
+
+    regions, heights = [], []
+    for i, (line, (left, top, right, bottom, col, col_left, col_right)) in enumerate(zip(lines, parsed)):
+        line_h = max(1, bottom - top)
+        heights.append(line_h)
+        lim_l, lim_r = hlimits[i]
+        # 垂直方向在相邻行中点内适当留白，避免行距或换行把译文压成极小字号
+        v_slack = max(4, int(round(line_h * 0.6)))
+        lim_t = max(0, top - v_slack)
+        lim_b = min(height, bottom + v_slack)
+        for j, (ol, ot, or_, ob, _, _, _) in enumerate(parsed):
+            if i == j:
+                continue
+            olim_l, olim_r = hlimits[j]
+            if min(lim_r, olim_r) <= max(lim_l, olim_l):
+                continue
+            if ob <= top + 2:
+                lim_t = max(lim_t, (ob + top) // 2)
+            elif ot >= bottom - 2:
+                lim_b = min(lim_b, (bottom + ot) // 2)
+        lim_t = min(lim_t, top)
+        lim_b = max(lim_b, bottom)
+
+        center = (left + right) / 2
         col_width = col_right - col_left
         centered = abs(center - (col_left + col_right) / 2) <= max(8, (col_width if len(columns) > 1 else width) * 0.10)
         if len(columns) > 1:
             centered = centered and left - col_left > col_width * 0.12 and right - left < col_width * 0.78
         region = {"bounds": [left, top, right, bottom],
-                  "limit": [col_left, top, col_right, bottom],
+                  "limit": [lim_l, lim_t, lim_r, lim_b],
                   "background": [32, 32, 32], "foreground": [255, 255, 255],
                   "centered": centered}
         region["background"] = sample_background(region, image)
