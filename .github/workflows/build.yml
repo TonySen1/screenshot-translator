@@ -43,7 +43,7 @@ jobs:
              /Ithird_party /Fo:build\ ^
              src\*.c third_party\cJSON.c
           if errorlevel 1 exit /b 1
-          cl /nologo /c /std:c++17 /utf-8 /W4 /O2 /MT /GS- /Gy ^
+          cl /nologo /c /std:c++17 /EHsc /utf-8 /W4 /O2 /MT /GS- /Gy ^
              /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS ^
              /Ithird_party /Fo:build\ ^
              src\*.cpp
@@ -76,19 +76,20 @@ jobs:
           Write-Output ("size = {0:N0} bytes ({1:N1} KB)" -f $f.Length, ($f.Length/1KB))
           "ARTIFACT_SIZE=$($f.Length)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: 准备并打包 PaddleOCR 运行时
+      - name: 准备并打包原生 PaddleOCR 运行时
         shell: pwsh
         run: |
           ./setup-ocr.ps1 -CacheDirectory (Join-Path $env:RUNNER_TEMP 'paddle-ocr-cache')
-          & .\build\ocr\python.exe -I -B -X utf8 .\tests\test_ocr_worker.py
-          if ($LASTEXITCODE -ne 0) { throw 'OCR worker tests failed' }
-          $env:OCR_TABLE_RUNTIME = (Resolve-Path .\build\ocr).Path
-          & .\build\ocr\python.exe -I -B -X utf8 .\tests\test_ocr_table.py
-          if ($LASTEXITCODE -ne 0) { throw 'OCR table tests failed' }
+          $p = Start-Process -FilePath .\build\screenshot-translator.exe -ArgumentList '--ocr-selftest' -WorkingDirectory .\build -Wait -PassThru
+          if (Test-Path .\build\ocr-selftest.log) { Get-Content .\build\ocr-selftest.log -Encoding utf8 | Write-Output }
+          if ($p.ExitCode -ne 0) { throw "Native OCR selftest failed (exit $($p.ExitCode))" }
+          Remove-Item .\build\ocr-selftest.log -Force -ErrorAction SilentlyContinue
           Copy-Item build\screenshot-translator.exe build\ScreenshotTranslator.exe
           Copy-Item LICENSE build\LICENSE
           tar.exe -a -cf build\ScreenshotTranslator-windows-x64.zip -C build ScreenshotTranslator.exe LICENSE ocr
           if ($LASTEXITCODE -ne 0) { throw 'OCR package creation failed' }
+          $z = Get-Item build\ScreenshotTranslator-windows-x64.zip
+          Write-Output ("zip size = {0:N2} MB" -f ($z.Length / 1MB))
 
       - uses: actions/upload-artifact@v4
         with:

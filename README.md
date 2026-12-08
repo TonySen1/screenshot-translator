@@ -99,7 +99,7 @@ Windows 截图翻译小工具：按快捷键框选屏幕区域，译文直接浮
 powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-ocr.ps1
 ```
 
-产物在 `build\` 下，`build\ocr` 不要移走。界面与截图用 C11 / Win32，`src/overlay_gdiplus.cpp` 是唯一的 C++ 单元，OCR 由 `ocr/worker.py` 在常驻子进程里运行。
+产物在 `build\` 下，`build\ocr` 不要移走。界面与截图用 C11 / Win32，`src/overlay_gdiplus.cpp` 与 `src/ocr_engine.cpp` 为 C++ 单元，本地 OCR 通过 `onnxruntime.dll` 原生 C API 在进程内运行，不依赖 Python 或 OpenCV。
 
 ## 常见问题
 

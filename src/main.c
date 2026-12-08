@@ -379,6 +379,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance,
     /* DPI 感知必须在任何窗口创建之前 */
     set_dpi_awareness();
 
+    /* 原生 OCR 自测模式：不占单实例互斥锁，不建托盘，直接跑完返回退出码 */
+    if (command_line != NULL && wcsstr(command_line, L"--ocr-selftest") != NULL) {
+        wchar_t exe_dir[MAX_PATH] = L".";
+        get_exe_dir(exe_dir, MAX_PATH);
+        wchar_t log_p[MAX_PATH];
+        path_join(log_p, MAX_PATH, exe_dir, L"ocr-selftest.log");
+        log_init(log_p);
+        BOOL pass = ocr_selftest(exe_dir);
+        log_close();
+        return pass ? 0 : 1;
+    }
+
     /* 注册工具栏等公共控件类（设置窗口的滑块要用） */
     settings_init();
 

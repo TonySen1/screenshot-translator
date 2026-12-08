@@ -26,7 +26,7 @@ cl /nologo /c /std:c11 /utf-8 /W4 /O2 /MT /GS- /Gy ^
 if errorlevel 1 goto :failed
 
 echo [3/3] cl (C++) + link
-cl /nologo /c /std:c++17 /utf-8 /W4 /O2 /MT /GS- /Gy ^
+cl /nologo /c /std:c++17 /EHsc /utf-8 /W4 /O2 /MT /GS- /Gy ^
    /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS ^
    /Ithird_party /Fo:build\ ^
    src\*.cpp

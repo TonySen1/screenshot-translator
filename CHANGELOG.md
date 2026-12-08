@@ -4,6 +4,17 @@
 
 ---
 
+## v2.1.3 — 2026-12-08
+
+### 重大优化
+
+- **原生 C++ 重写本地 PaddleOCR 引擎**：彻底移除嵌入式 Python、OpenCV、NumPy、Pillow、Shapely 与 RapidOCR 子进程，直接通过 `onnxruntime.dll` C API 在进程内运行三套模型（PP-OCRv6 检测/识别 + 韩语 PP-OCRv5 复核）。
+- **体积大幅瘦身**：`ocr` 运行时体积从 **247 MB** 降至 **49 MB**（缩减 **80%**），发布包 ZIP 降至约 **33 MB**；模型冷加载提速至约 **125 ms**，且不再有常驻 Python 子进程。
+- 更新应用与托盘图标（多尺寸高清晰圆角 `app.ico`）。
+- 新增 `--ocr-selftest` 原生 OCR 离线自测，CI 与本地构建零 Python 依赖即可完成英/日/韩与表格识别回归验证。
+
+---
+
 ## v2.1.2 — 2026-12-07
 
 ### 优化
